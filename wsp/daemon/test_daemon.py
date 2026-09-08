@@ -116,13 +116,16 @@ class Counter(QtCore.QObject):
 class PyroGUI(QtCore.QObject):   
 
                   
-    def __init__(self, ns_host, parent=None ):            
+    def __init__(self, ns_host, register_interval = None, parent=None ):            
         super(PyroGUI, self).__init__(parent)   
         print(f'main: running in thread {threading.get_ident()}')
         
         self.counter = Counter(start = 0, step = 1, dt = 1000, name = 'counter', verbose = False)
-                
-        self.pyro_thread = daemon_utils.PyroDaemon(obj = self.counter, name = 'counter', ns_host = ns_host)
+        
+        kwargs = {}
+        if register_interval is not None:
+            kwargs['register_interval'] = register_interval
+        self.pyro_thread = daemon_utils.PyroDaemon(obj = self.counter, name = 'counter', ns_host = ns_host, **kwargs)
         self.pyro_thread.start()
         
         """
@@ -154,9 +157,10 @@ if __name__ == "__main__":
     verbose = False
     doLogging = True
     ns_host = None
+    register_interval = None
     
-    options = "vpn:"
-    long_options = ["verbose", "print", "ns_host:"]
+    options = "vpn:i:"
+    long_options = ["verbose", "print", "ns_host=", "register_interval="]
     arguments, values = getopt.getopt(args, options, long_options)
     # checking each argument
     print()
@@ -173,12 +177,14 @@ if __name__ == "__main__":
             print("Running in PRINT mode (instead of log mode).")
         elif currentArgument in ("-n", "--ns_host"):
             ns_host = currentValue
+        elif currentArgument in ("-i", "--register_interval"):
+            register_interval = float(currentValue)
     
     ##### RUN THE APP #####
     app = QtCore.QCoreApplication(sys.argv)
     
     
-    main = PyroGUI(ns_host = ns_host)
+    main = PyroGUI(ns_host = ns_host, register_interval = register_interval)
 
     
     signal.signal(signal.SIGINT, sigint_handler)
