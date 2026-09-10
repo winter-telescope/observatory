@@ -118,6 +118,15 @@ class BaseCamera(QtCore.QObject):
         self.active_operation_time = None
         self.state_sync_grace_period = 2.0  # seconds to wait for daemon state sync
 
+        # Daemon status freshness. The daemon stamps its status every poll
+        # (1 Hz); if the stamp stops advancing the daemon is alive but its
+        # poll loop is stuck (e.g. behind a hung GUI). Both sides use
+        # datetime.utcnow().timestamp() on the same machine.
+        self.daemon_status_stale_after = self.config.get(
+            "camera_link", {}
+        ).get("stale_status_s", 10.0)
+        self.daemon_status_stale = False
+
         # Default value handling
         self.default = self.config.get("default_value", -999)
 
@@ -349,6 +358,7 @@ class BaseCamera(QtCore.QObject):
 
                 # Now parse the rest of the state
                 self.parse_state()
+                self._update_status_freshness()
 
             except Exception as e:
                 if self.verbose:
@@ -356,6 +366,29 @@ class BaseCamera(QtCore.QObject):
                 self.connected = False
                 self.is_connected = False
                 self.camera_state = CameraState.ERROR
+                self.state.update({"is_connected": False, "timestamp": self.timestamp})
+
+    def _update_status_freshness(self):
+        """Flag a daemon whose status stamp has stopped advancing."""
+        remote_ts = self.remote_state.get("timestamp")
+        try:
+            age = self.timestamp - float(remote_ts)
+        except (TypeError, ValueError):
+            age = -999.0
+        stale = age > self.daemon_status_stale_after
+        if stale != self.daemon_status_stale:
+            self.daemon_status_stale = stale
+            if stale:
+                self.log(
+                    f"daemon {self.daemonname} status is stale ({age:.0f}s old): "
+                    "daemon alive but not polling its GUI",
+                    level=logging.WARNING,
+                )
+            else:
+                self.log(f"daemon {self.daemonname} status is fresh again")
+        self.state.update(
+            {"daemon_status_age": age, "daemon_status_stale": stale}
+        )
 
     def parse_state(self):
         """Parse state - must be implemented by subclasses"""
