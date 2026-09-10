@@ -214,6 +214,23 @@ class control(QtCore.QObject):
             nameserverd.launch()
             # Pyro5.nameserver.start_ns_loop(host = self.ns_host) # this will hang here.
 
+        # Drop name server entries left behind by camera daemons that are no
+        # longer answering (e.g. the spring daemon that used to run on the
+        # camera PC). A stale entry makes every housekeeping tick try to
+        # connect to a dead address, which stalls the main thread; seen
+        # 2026-09-09 when the camera PC was off. Runs after the name server
+        # is known to be up and before any daemon is launched.
+        try:
+            pruned = daemon_utils.prune_dead_registrations(
+                self.ns_host,
+                names=["SPRINGCamera", "SUMMERCamera"],
+                timeout=3.0,
+                logger=self.logger,
+            )
+            self.logger.info(f"sysControl: camera daemon registrations at startup: {pruned}")
+        except Exception as e:
+            self.logger.warning(f"sysControl: could not prune stale registrations: {e}")
+
         if mode in ["r", "i", "m"]:
             # test daemon
             self.testd = daemon_utils.PyDaemon(

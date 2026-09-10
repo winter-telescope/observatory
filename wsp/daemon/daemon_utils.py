@@ -18,6 +18,7 @@ multithreaded programs.
 @author: nlourie
 """
 
+import logging
 import os
 import signal
 import subprocess
@@ -28,7 +29,9 @@ import threading
 import time
 
 import psutil
+import Pyro5.client
 import Pyro5.core
+import Pyro5.errors
 import Pyro5.server
 import Pyro5.socketutil
 
@@ -39,6 +42,81 @@ from PyQt5 import QtCore
 # add the wsp directory to the PATH
 wsp_path = os.path.dirname(os.getcwd())
 sys.path.insert(1, wsp_path)
+
+
+def locate_ns_with_timeout(ns_host, timeout=3.0):
+    """Name server proxy with a bounded connect/call timeout."""
+    ns_name = getattr(Pyro5.core, "NAMESERVER_NAME", "Pyro.NameServer")
+    ns = Pyro5.client.Proxy(f"PYRO:{ns_name}@{ns_host}:{Pyro5.config.NS_PORT}")
+    ns._pyroTimeout = timeout
+    ns._pyroBind()
+    return ns
+
+
+def prune_dead_registrations(ns_host, names, timeout=3.0, logger=None):
+    """Remove name server entries whose daemon no longer answers.
+
+    A daemon that dies (or whose machine goes away) leaves its registration
+    behind; clients that look the name up then try to connect to a dead
+    address on every poll. For a host that is switched off that is a
+    multi-second ARP timeout per attempt, on WSP's main thread. Each name in
+    ``names`` is looked up and pinged with ``timeout``; entries that do not
+    answer are removed. Live entries are left alone (and reported, since a
+    live daemon somewhere else may be about to collide with one WSP launches).
+
+    Returns {name: "removed" | "alive" | "absent"}; never raises.
+    """
+    def log(msg, level=logging.INFO):
+        if logger is None:
+            print(f"prune_dead_registrations: {msg}")
+        else:
+            logger.log(level=level, msg=f"prune_dead_registrations: {msg}")
+
+    results = {}
+    try:
+        ns = locate_ns_with_timeout(ns_host, timeout)
+    except Exception as e:
+        log(f"could not reach name server at {ns_host}: {e}", level=logging.WARNING)
+        return {name: "absent" for name in names}
+
+    try:
+        for name in names:
+            try:
+                uri = ns.lookup(name)
+            except Pyro5.errors.NamingError:
+                results[name] = "absent"
+                continue
+            except Exception as e:
+                log(f"lookup of {name} failed: {e}", level=logging.WARNING)
+                results[name] = "absent"
+                continue
+
+            proxy = Pyro5.client.Proxy(uri)
+            proxy._pyroTimeout = timeout
+            try:
+                proxy._pyroBind()
+                results[name] = "alive"
+                log(f"{name} is alive at {uri}; leaving its registration")
+            except Exception as e:
+                try:
+                    ns.remove(name)
+                    results[name] = "removed"
+                    log(f"removed stale registration {name} -> {uri} ({type(e).__name__})",
+                        level=logging.WARNING)
+                except Exception as e2:
+                    log(f"could not remove stale {name}: {e2}", level=logging.WARNING)
+                    results[name] = "absent"
+            finally:
+                try:
+                    proxy._pyroRelease()
+                except Exception:
+                    pass
+    finally:
+        try:
+            ns._pyroRelease()
+        except Exception:
+            pass
+    return results
 
 
 class PyroDaemon(QtCore.QThread):
