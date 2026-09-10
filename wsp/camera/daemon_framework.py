@@ -623,10 +623,15 @@ class BaseCameraInterface(QtCore.QObject):
         if not imdir:
             imdir = self.getDefaultImageDirectory()
 
-        if not os.path.exists(imdir):
-            os.makedirs(imdir)
+        # The unexpanded path (e.g. "~/data/images/...") is what gets sent to
+        # the GUI, which expands it on its own machine. Locally we expand it
+        # too, so the directory is created under the home directory rather
+        # than as a literal "~" folder under the daemon's working directory.
+        local_imdir = os.path.expanduser(imdir)
+        if not os.path.exists(local_imdir):
+            os.makedirs(local_imdir)
 
-        return os.path.join(imdir, imname + self.getFileExtension())
+        return os.path.join(local_imdir, imname + self.getFileExtension())
 
     def getDefaultSymLinkPath(self):
         """Get default symbolic link path for the last image taken"""

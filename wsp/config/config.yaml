@@ -330,6 +330,21 @@ summer_camera:
     # robotic startup TEC target (C). Must lie within the QHY42PRO clamp
     # range -45..+20 C; the daemon clamps out-of-range values with a warning.
     tec_setpoint: 0.0
+    # daemon <-> GUI link (see summer_camera_daemon.pollCameraStatus)
+    reconnect_interval: 10.0             # s between reconnect attempts while the GUI is down
+    status_failures_before_disconnect: 2 # consecutive non-success get_status replies => link down
+
+# SPRING camera daemon <-> GUI connection. The pirtcam GUI (TCP JSON command
+# server, pirt-camera-control/src/pirtcam/command_server.py) runs on the spring
+# camera computer, kept alive there by pirtcam-watchdog. spring_camera_daemon.py
+# runs HERE on the main computer (launched by systemControl in r/m modes) and
+# talks to the GUI over the network.
+spring_camera:
+    gui_host: '192.168.1.15'
+    gui_port: 5555
+    status_timeout: 30.0                 # s to wait for a GET_STATUS reply before counting a failure
+    reconnect_interval: 10.0             # s between reconnect attempts while the GUI is down
+    status_failures_before_disconnect: 2 # consecutive non-success GET_STATUS replies => link down
 
 ########## TELEMETRY SERVERS ##########
 # define telemetry servers

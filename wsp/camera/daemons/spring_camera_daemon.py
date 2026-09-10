@@ -25,26 +25,74 @@ class SpringCameraInterface(BaseCameraInterface):
     """
 
     def __init__(self, *args, **kwargs):
+        # GUI link bookkeeping. Must exist before super().__init__ because
+        # the framework calls setup_connection()/pollCameraStatus() from there.
+        self.cam = None
+        self.camera_status = {}
+        self._last_connect_attempt = 0.0
+        self._status_failures = 0
+        self._link_error = False  # we put camera_state in ERROR for link reasons
+        self._state_before_link_error = CameraState.OFF
         super().__init__(*args, **kwargs)
-        # Additional initialization if needed
+
+    # === GUI link management ===
+    def _gui_conf(self, key, default):
+        return self.config.get("spring_camera", {}).get(key, default)
 
     def setup_connection(self):
-        """Set up connections specific to the SPRING camera."""
-        self.log("Setting up connection to SPRING camera...")
+        """(Re)connect to the SPRING camera GUI command server.
 
+        Safe to call repeatedly: any previous client is torn down first, and
+        the GUI must answer a GET_STATUS before we consider it connected, so
+        the init commands are only ever sent to a responsive GUI.
+        """
+        self._last_connect_attempt = time.monotonic()
         self.camera_status = {}
+        self._status_failures = 0
 
+        host = self._gui_conf("gui_host", "localhost")
+        port = self._gui_conf("gui_port", 5555)
+        status_timeout = self._gui_conf("status_timeout", 30.0)
+        self.log(f"Setting up connection to SPRING camera GUI at {host}:{port}...")
+
+        # drop any stale connection before making a new one
+        if self.cam is not None:
+            try:
+                self.cam.disconnect()
+            except Exception:
+                pass
+            self.cam = None
+
+        cam = None
         try:
-            self.cam = CameraClient(host="localhost", port=5555)
-            self.cam.connect()
+            try:
+                cam = CameraClient(host=host, port=port, status_timeout=status_timeout)
+            except TypeError:
+                # older pirtcam without the timeout keyword arguments
+                cam = CameraClient(host=host, port=port)
+            cam.connect()
 
+            reply = cam.get_status()
+            if not (isinstance(reply, dict) and reply.get("status") == "success"):
+                raise ConnectionError(f"GUI did not answer GET_STATUS: {reply}")
+
+            self.cam = cam
             self.initialize_camera()
+            self.camera_status = reply
             self.connected = True
-            self.log("Connected to SPRING camera.")
+            self.log(f"Connected to SPRING camera GUI at {host}:{port}.")
+            self._apply_link_state()
 
         except Exception as e:
-            self.log(f"Failed to connect to SPRING camera: {e}")
+            self.log(f"Failed to connect to SPRING camera GUI: {e}")
+            if cam is not None:
+                try:
+                    cam.disconnect()
+                except Exception:
+                    pass
+            self.cam = None
             self.connected = False
+            self._apply_link_state()
 
     def initialize_camera(self):
         """Initialize the SPRING camera with necessary settings."""
@@ -52,24 +100,90 @@ class SpringCameraInterface(BaseCameraInterface):
         self.cam.set_correction("OFFSET", "OFF")
         self.cam.set_correction("SUB", "OFF")
 
+    def _mark_disconnected(self, reason):
+        if self.connected:
+            self.log(f"Lost connection to SPRING camera GUI: {reason}", level=logging.ERROR)
+        self.connected = False
+        self.camera_status = {}
+        self._status_failures = 0
+        self._apply_link_state()
+
+    def _maybe_reconnect(self):
+        """Retry the GUI connection, rate limited by spring_camera.reconnect_interval."""
+        interval = self._gui_conf("reconnect_interval", 10.0)
+        if time.monotonic() - self._last_connect_attempt >= interval:
+            self.setup_connection()
+
     def pollCameraStatus(self):
-        """Poll the camera status"""
-        if not self.connected:
-            self.log("Camera not connected.")
+        """Poll the camera status.
+
+        Any transport error, or repeated non-success replies (e.g. the GUI is
+        alive but not answering), marks the GUI link down. While it is down
+        we keep retrying the connection so a GUI restarted by the watchdog is
+        picked up automatically.
+        """
+        if not self.connected or self.cam is None:
+            self._maybe_reconnect()
             return
 
         try:
-            self.camera_status = self.cam.get_status()
-            # if self.verbose:
-            #    self.log(self.camera_status)
-
+            reply = self.cam.get_status()
         except Exception as e:
-            self.log(f"Error polling camera status: {e}")
-            self.connected = False
-        finally:
-            if not self.connected:
-                # Try to reconnect
-                self.setup_connection()
+            self._mark_disconnected(f"error polling camera status: {e}")
+            self._maybe_reconnect()
+            return
+
+        if isinstance(reply, dict) and reply.get("status") == "success":
+            self._status_failures = 0
+            self.camera_status = reply
+            self._apply_link_state()
+            return
+
+        self._status_failures += 1
+        max_failures = self._gui_conf("status_failures_before_disconnect", 2)
+        self.log(
+            f"GET_STATUS not successful ({self._status_failures}/{max_failures}): {reply}",
+            level=logging.WARNING,
+        )
+        if self._status_failures >= max_failures:
+            self._mark_disconnected("GUI stopped answering GET_STATUS")
+            self._maybe_reconnect()
+
+    def _apply_link_state(self):
+        """Reflect the GUI link and the GUI's own camera link in camera_state.
+
+        The daemon cannot vouch for the camera when the GUI is unreachable or
+        when the GUI reports camera_connected False (camera off / serial link
+        dead), so camera_state goes to ERROR in either case, and returns to
+        READY by itself once both links are good again. Only transitions that
+        this method caused are undone; ERROR set by a failed command stays
+        until the next successful command, as before. Nothing is forced while
+        a command is running or pending completion.
+        """
+        if not self.connected:
+            healthy, reason = False, "GUI unreachable"
+        else:
+            camera_connected = self.camera_status.get("data", {}).get("camera_connected")
+            if camera_connected is None:
+                healthy, reason = True, ""  # older GUI without the key: trust it
+            elif camera_connected:
+                healthy, reason = True, ""
+            else:
+                healthy, reason = False, "GUI reports camera not connected"
+
+        busy = self.command_running or self.pending_command_completion is not None
+        if not healthy:
+            if not self._link_error and not busy:
+                self._link_error = True
+                self._state_before_link_error = self._camera_state
+                self.log(f"{reason}; camera state -> ERROR", level=logging.WARNING)
+                self.update_camera_state(CameraState.ERROR)
+        elif self._link_error:
+            self._link_error = False
+            previous = getattr(self, "_state_before_link_error", CameraState.OFF)
+            if self._camera_state == CameraState.ERROR and not busy:
+                self.log(f"GUI and camera links restored; camera state -> {previous.value}")
+                self.update_camera_state(previous)
 
     # === Update the Camera Status Dictionary ===
     def update_camera_state_info(self):
@@ -465,7 +579,22 @@ class SpringCameraInterface(BaseCameraInterface):
     def _check_exposure_complete(self) -> bool:
         """Check if exposure has completed by polling camera status"""
         try:
-            # Poll the GUI for current status
+            # Without a fresh status snapshot we cannot know; keep waiting
+            # (the command timeout will flag ERROR if the GUI never comes
+            # back). Declaring completion here would hand WSP a file that
+            # was never written.
+            if not self.connected or "data" not in self.camera_status:
+                if (
+                    not hasattr(self, "_last_nostatus_log")
+                    or (datetime.utcnow().timestamp() - self._last_nostatus_log) > 5
+                ):
+                    self.log(
+                        "No GUI status available while exposing; waiting",
+                        level=logging.WARNING,
+                    )
+                    self._last_nostatus_log = datetime.utcnow().timestamp()
+                return False
+
             status_data = self.camera_status.get("data", {})
 
             # Check if camera is still capturing
