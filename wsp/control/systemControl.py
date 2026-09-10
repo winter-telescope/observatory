@@ -121,6 +121,7 @@ class control(QtCore.QObject):
             "watchdogd.py",
             "winterFilterd.py",
             "springFilterd.py",
+            "spring_camera_daemon.py",
         ]
         daemon_utils.cleanup(daemons_to_kill)
 
@@ -343,6 +344,18 @@ class control(QtCore.QObject):
                 args=summerfwargs,
             )
             self.daemonlist.add_daemon(self.summerfwd)
+
+            # SPRING camera interface daemon. Runs here on the main computer
+            # and talks to the pirtcam GUI on the spring camera PC over the
+            # network (config.yaml spring_camera:). Only launched when spring
+            # is an active camera; it dies with WSP like the other daemons.
+            if "spring" in self.config.get("active_cameras", []):
+                self.springcamd = daemon_utils.PyDaemon(
+                    name="springcam",
+                    filepath=f"{wsp_path}/camera/daemons/spring_camera_daemon.py",
+                    args=["-n", self.ns_host],
+                )
+                self.daemonlist.add_daemon(self.springcamd)
 
             # watchdog monitor daemon
             if self.disable_watchdog:
