@@ -318,7 +318,7 @@ multi_camera_enabled: True
 active_cameras:
     - "winter"
     #- "summer"
-    - "spring"
+    #- "spring"
 
 # SUMMER camera daemon <-> GUI connection (see docs/SummerCameraGuiHandoff.md).
 # The GUI server (cmos_camera_gui, headless service mode) runs on the summer
