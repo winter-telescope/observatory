@@ -127,6 +127,16 @@ class BaseCamera(QtCore.QObject):
         ).get("stale_status_s", 10.0)
         self.daemon_status_stale = False
 
+        # Bound every Pyro call to the daemon (and to the hk state object).
+        # Without this a stale name server entry pointing at a dead host
+        # blocks the housekeeping tick for the OS connect timeout on every
+        # poll. With it, one poll pays at most pyro_timeout, the client marks
+        # the daemon disconnected, and later ticks fall back to the fast
+        # local lookup until the daemon reappears. Daemon commands are
+        # dispatched asynchronously on the daemon side and return at once,
+        # so the same bound is safe for commands.
+        self.pyro_timeout = self.config.get("camera_link", {}).get("pyro_timeout", 5.0)
+
         # Default value handling
         self.default = self.config.get("default_value", -999)
 
@@ -227,6 +237,7 @@ class BaseCamera(QtCore.QObject):
             ns = Pyro5.core.locate_ns(host=self.ns_host_camera)
             uri = ns.lookup(self.daemonname)
             self.remote_object = Pyro5.client.Proxy(uri)
+            self.remote_object._pyroTimeout = self.pyro_timeout
             self.connected = True
             self.is_connected = True
         except Exception as e:
@@ -241,6 +252,7 @@ class BaseCamera(QtCore.QObject):
             ns = Pyro5.core.locate_ns(host=self.ns_host_hk)
             uri = ns.lookup("state")
             self.remote_hk_state_object = Pyro5.client.Proxy(uri)
+            self.remote_hk_state_object._pyroTimeout = self.pyro_timeout
             self.hk_connected = True
         except:
             self.hk_connected = False

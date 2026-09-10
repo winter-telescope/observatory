@@ -346,6 +346,11 @@ spring_camera:
     reconnect_interval: 10.0             # s between reconnect attempts while the GUI is down
     status_failures_before_disconnect: 2 # consecutive non-success GET_STATUS replies => link down
 
+# WSP-side clients of the spring/summer camera daemons (wsp/camera/camera.py)
+camera_link:
+    pyro_timeout: 5.0     # s; bound on every Pyro call to a camera daemon (a stale/dead entry costs at most this, once)
+    stale_status_s: 10.0  # s; daemon status older than this => daemon_status_stale flag
+
 ########## TELEMETRY SERVERS ##########
 # define telemetry servers
 telemetry_server:
