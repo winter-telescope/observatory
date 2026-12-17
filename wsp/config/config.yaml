@@ -726,7 +726,7 @@ focus_loop_param:
     cameras:
         winter:
             filterID: 'J'
-            nominal_focus: 12150
+            nominal_focus: 11900
             sweep_param:
                 total_throw: 500
                 nsteps: 6
