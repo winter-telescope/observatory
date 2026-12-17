@@ -79,7 +79,7 @@ from command import commandParser
 from control.roboOperator import TargetError
 from daemon import daemon_utils
 from focuser import summerFocusLoop
-from utils import logging_setup, utils
+from utils import logging_setup, sky_offsets, utils
 
 # GLOBAL VARS
 
@@ -1116,7 +1116,9 @@ class Wintercmd(QtCore.QObject):
         # dec_j2000_deg_goal = end.dec.deg
 
         # calculate the literal difference required by PWI4 mount_offset
-        ra_delta_arcsec = end.ra.arcsecond - start.ra.arcsecond
+        # (RA is a coordinate difference, wrapped so a dither across 0h/24h
+        # is a small number rather than ~ +/- 360 degrees)
+        ra_delta_arcsec = sky_offsets.ra_coord_delta_arcsec(start.ra.hour, end.ra.hour)
         dec_delta_arcsec = end.dec.arcsecond - start.dec.arcsecond
 
         if do_relative_offset:
@@ -1129,6 +1131,15 @@ class Wintercmd(QtCore.QObject):
             dec_delta_arcsec_from_current = (
                 dec_delta_arcsec - self.state["mount_offsets_dec_arcsec_total"]
             )
+        # the offset totals PWI4 should report once this dither is applied
+        # (only used for diagnostics if the dither fails to settle)
+        ra_total_goal_arcsec = (
+            self.state["mount_offsets_ra_arcsec_total"] + ra_delta_arcsec_from_current
+        )
+        dec_total_goal_arcsec = (
+            self.state["mount_offsets_dec_arcsec_total"]
+            + dec_delta_arcsec_from_current
+        )
         # what is the total angular 3d distance to travel?
         sep = start.separation(end)
 
@@ -1190,13 +1201,17 @@ class Wintercmd(QtCore.QObject):
             )
 
         # now check to make sure it got to the right place
-        if goal_alt < 35:
-            threshold_arcsec = 5.0  # 1.0 #NPL 8-16-22: increased this to handle times where there is more rms pointing jitter, noticed this when pointing ~20 deg alt
-        else:
-            # threshold_arcsec = 1.0
-            threshold_arcsec = (
-                5.0  # 1.0 #NPL 6-27-23: increased to work with larger dithers (eg 600")
-            )
+        # threshold_arcsec: the dither is accepted once the mount has settled
+        #   within this distance of the goal (on the sky). Missing by more
+        #   than this fails the dither and the observation attempt.
+        #   History: was 1.0; NPL 8-16-22 raised to 5.0 for rms pointing
+        #   jitter at low alt (~20 deg); NPL 6-27-23 raised to 5.0 everywhere
+        #   to work with larger dithers (eg 600")
+        # warn_threshold_arcsec: a dither that lands between this and
+        #   threshold_arcsec is still accepted, but logged as a warning so
+        #   that sloppy dithers can be found afterwards.
+        threshold_arcsec = 5.0
+        warn_threshold_arcsec = 1.0
         # wait for the dist to target to be low and the ra/dec near what they're meant to be
         ## Wait until end condition is satisfied, or timeout ##
         condition = True
@@ -1224,17 +1239,24 @@ class Wintercmd(QtCore.QObject):
                 and (abs(self.state["mount_alt_dist_to_target"]) < threshold_arcsec)
             )
 
-            ra_dist_hours = abs(self.state["mount_ra_j2000_hours"] - end.ra.hour)
-            ra_dist_arcsec = ra_dist_hours * (360 / 24.0) * 3600.0
-            # print(f'ra dist to target = {ra_dist_arcsec:.2f} arcsec')
-            ra_in_range = ra_dist_arcsec < threshold_arcsec
+            # How far is the mount from the dither goal, ON THE SKY. Do not
+            # compare the raw RA coordinate difference to the threshold: it
+            # is inflated by 1/cos(dec), so near the pole a settled mount
+            # (e.g. 1 arcsec off at dec = 81 deg reads as 7 arcsec of RA)
+            # would never pass and every dither would time out.
+            (
+                ra_resid_arcsec,
+                dec_resid_arcsec,
+                sep_resid_arcsec,
+            ) = sky_offsets.on_sky_residual_arcsec(
+                self.state["mount_ra_j2000_hours"],
+                self.state["mount_dec_j2000_deg"],
+                end.ra.hour,
+                end.dec.deg,
+            )
+            on_target = sep_resid_arcsec < threshold_arcsec
 
-            dec_dist_deg = abs(self.state["mount_dec_j2000_deg"] - end.dec.deg)
-            dec_dist_arcsec = dec_dist_deg * 3600.0
-            # print(f'dec dist to target = {dec_dist_arcsec:.2f} arcsec')
-            dec_in_range = dec_dist_arcsec < threshold_arcsec
-
-            stop_condition = dist_to_target_low and ra_in_range and dec_in_range
+            stop_condition = dist_to_target_low and on_target
 
             # do this in 2 steps. first shift the buffer forward (up to the last one. you end up with the last element twice)
             stop_condition_buffer[:-1] = stop_condition_buffer[1:]
@@ -1244,14 +1266,35 @@ class Wintercmd(QtCore.QObject):
             if all(entry == condition for entry in stop_condition_buffer):
                 break
             if dt > timeout:
-                msg = f"wintercmd: mount dither timed out after {timeout} seconds before completing: ra_dist_arcsec = {ra_dist_arcsec}, dec_dist_arcsec = {dec_dist_arcsec}, "
-                msg += f"dist to target arcsec (alt, az) = ({self.state['mount_az_dist_to_target']}, {self.state['mount_alt_dist_to_target']}"
+                msg = (
+                    f"wintercmd: mount dither timed out after {timeout} seconds before completing: "
+                    f"on-sky residual from goal = {sep_resid_arcsec:.2f} arcsec "
+                    f"(ra*cos(dec) = {ra_resid_arcsec:.2f}, dec = {dec_resid_arcsec:.2f}, "
+                    f"threshold = {threshold_arcsec:.1f}) at dec = {end.dec.deg:.2f} deg, "
+                    f"mount dist to target arcsec (alt, az) = "
+                    f"({self.state['mount_alt_dist_to_target']:.2f}, {self.state['mount_az_dist_to_target']:.2f}), "
+                    f"mount_is_slewing = {self.state['mount_is_slewing']}, "
+                    f"offset totals arcsec (ra, dec) = "
+                    f"({self.state['mount_offsets_ra_arcsec_total']:.2f}, {self.state['mount_offsets_dec_arcsec_total']:.2f}), "
+                    f"expected ({ra_total_goal_arcsec:.2f}, {dec_total_goal_arcsec:.2f})"
+                )
                 self.logger.info(msg)
                 self.alertHandler.slack_log(msg)
                 raise TimeoutError(
                     f"command timed out after {timeout} seconds before completing"
                 )
-        self.logger.info(f"Mount Offset complete")
+        msg = (
+            f"Mount Offset complete: on-sky residual from goal = {sep_resid_arcsec:.2f} arcsec "
+            f"(ra*cos(dec) = {ra_resid_arcsec:.2f}, dec = {dec_resid_arcsec:.2f})"
+        )
+        if sep_resid_arcsec > warn_threshold_arcsec:
+            # close enough to keep observing, but worth knowing about
+            self.logger.warning(
+                f"wintercmd: {msg} is more than {warn_threshold_arcsec:.1f} arcsec "
+                f"(dither accepted, limit is {threshold_arcsec:.1f} arcsec) at dec = {end.dec.deg:.2f} deg"
+            )
+        else:
+            self.logger.info(msg)
 
     def mount_random_dither_arcsec(self):
         """Usage: mount_random_dither <step>"""
